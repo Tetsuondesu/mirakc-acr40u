@@ -1,4 +1,4 @@
-name: Build mirakc v0.4.1 for ACR40U-A1 (ATR IFSC test)
+name: Build mirakc v0.4.1 for ACR40U-A1 (Nagano 6 services)
 on:
   workflow_dispatch:
 permissions:
@@ -46,7 +46,7 @@ jobs:
           git clone https://github.com/Khronos31/px4-userland.git px4-userland
           git -C px4-userland checkout --detach 7ad5f6691f77a9aa58c4097f8b6dfea77f6d9b6a
           git -C px4-userland submodule update --init --recursive
-      - name: Patch CCID endpoints and ATR IFSC fallback
+      - name: Patch CCID, ATR IFSC and Nagano 6 services
         working-directory: dtv-android
         shell: bash
         run: |
@@ -76,10 +76,27 @@ jobs:
                        'LOGI("ATR %d bytes", n);\n'
                        '    for (int i = 0; i < n; ++i) LOGI("ATR[%d]=%02x", i, (unsigned)atr[i]);')
           p.write_text(s)
+
+          # Local Nagano configuration: only filter when all six selected
+          # physical channels exactly match the user's verified lineup.
+          base = Path('mirakc/src/main/java/dev/khronos31/mirakc')
+          p = base / 'TerrestrialChannelSettings.kt'
+          s = p.read_text()
+          replace_once('    appendListHeaderWhenEmpty: Boolean = false\n): String = buildString {',
+                       '    appendListHeaderWhenEmpty: Boolean = false,\n    serviceIdsByChannel: Map<Int, Int> = emptyMap()\n): String = buildString {')
+          replace_once('            append("    channel: \'").append(channel.number).append("\'\\n")',
+                       '            append("    channel: \'").append(channel.number).append("\'\\n")\n            serviceIdsByChannel[channel.number]?.let { sid ->\n                append("    services: [").append(sid).append("]\\n")\n            }')
+          p.write_text(s)
+
+          p = base / 'MirakcSupervisor.kt'
+          s = p.read_text()
+          replace_once('            renderTerrestrialChannelConfig(\n                terrestrialChannels(),\n                appendListHeaderWhenEmpty = px4Generations.any { px4 -> px4.tuners.any { it.supportsTerrestrial } }\n            )',
+                       '            val channels = terrestrialChannels()\n            val mainServices = mapOf(22 to 30736, 23 to 30752, 24 to 30744, 26 to 30760, 28 to 30720, 32 to 30728)\n            renderTerrestrialChannelConfig(\n                channels,\n                appendListHeaderWhenEmpty = px4Generations.any { px4 -> px4.tuners.any { it.supportsTerrestrial } },\n                serviceIdsByChannel = if (channels.map { it.number }.toSet() == mainServices.keys) mainServices else emptyMap()\n            )')
+          p.write_text(s)
           PY
           git diff --check
           git diff | tee "$RUNNER_TEMP/acr40u.patch"
-          git -c user.name='Local test build' -c user.email='test@example.invalid' commit -am 'Test ACR40U-A1 endpoints and ATR IFSC fallback'
+          git -c user.name='Local test build' -c user.email='test@example.invalid' commit -am 'ACR40U-A1 IFSC and local Nagano main services'
           git rev-parse HEAD | tee "$RUNNER_TEMP/acr40u-source-commit.txt"
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
       - name: Build debug APK
@@ -99,21 +116,21 @@ jobs:
           mkdir -p output
           mapfile -t apks < <(find dtv-android/mirakc/build/outputs/apk/debug -name '*.apk' -type f)
           test "${#apks[@]}" -eq 1
-          cp "${apks[0]}" output/mirakc-v0.4.1-acr40u-ifsc-test.apk
+          cp "${apks[0]}" output/mirakc-v0.4.1-acr40u-nagano6.apk
           python3 - <<'PY'
           import zipfile
-          with zipfile.ZipFile('output/mirakc-v0.4.1-acr40u-ifsc-test.apk') as z:
+          with zipfile.ZipFile('output/mirakc-v0.4.1-acr40u-nagano6.apk') as z:
               libs = [n for n in z.namelist() if n.startswith('lib/armeabi-v7a/') and n.endswith('.so')]
               assert libs, 'APK lacks armeabi-v7a native libraries'
               print('\n'.join(libs))
           PY
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs output/mirakc-v0.4.1-acr40u-ifsc-test.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs output/mirakc-v0.4.1-acr40u-nagano6.apk
           (cd output && sha256sum *.apk > SHA256SUMS.txt)
           cp "$RUNNER_TEMP/acr40u.patch" "$RUNNER_TEMP/acr40u-source-commit.txt" output/
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: mirakc-v0.4.1-acr40u-ifsc-test
+          name: mirakc-v0.4.1-acr40u-nagano6
           path: output/
           if-no-files-found: error
       - name: Upload build log
