@@ -1,4 +1,4 @@
-name: Build mirakc v0.4.1 for ACR40U-A1
+name: Build mirakc v0.4.1 for ACR40U-A1 (ATR IFSC test)
 on:
   workflow_dispatch:
 permissions:
@@ -46,7 +46,7 @@ jobs:
           git clone https://github.com/Khronos31/px4-userland.git px4-userland
           git -C px4-userland checkout --detach 7ad5f6691f77a9aa58c4097f8b6dfea77f6d9b6a
           git -C px4-userland submodule update --init --recursive
-      - name: Patch CCID endpoint constants and record source commit
+      - name: Patch CCID endpoints and ATR IFSC fallback
         working-directory: dtv-android
         shell: bash
         run: |
@@ -61,11 +61,25 @@ jobs:
               s, count = re.subn(pattern, lambda m: m[1]+'0x'+new, s)
               if count != 1:
                   raise SystemExit(f'Unexpected source: {name}: {count} matches')
+          def replace_once(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit(f'Unexpected source: {old!r}')
+              s = s.replace(old, new, 1)
+
+          replace_once('static void read_parameters(void) {', '/* Read TA(i), i >= 3, associated with T=1 in the preceding TD.\n * TA2 is a specific-mode byte, not IFSC. Keep the ISO default if absent. */\nstatic int atr_t1_ifsc(const uint8_t *atr, int n) {\n    if (n < 2 || (atr[0] != 0x3b && atr[0] != 0x3f)) return 32;\n    int pos = 2, group = 1, protocol = -1;\n    unsigned y = atr[1] >> 4;\n    int ifsc = 32;\n    for (;;) {\n        int ta = -1;\n        if (y & 1) { if (pos >= n) return 32; ta = atr[pos++]; }\n        if (y & 2) { if (pos >= n) return 32; ++pos; }\n        if (y & 4) { if (pos >= n) return 32; ++pos; }\n        if (group >= 3 && protocol == 1 && ta >= 16 && ta <= 254)\n            ifsc = ta;\n        if (!(y & 8)) break;\n        if (pos >= n) return 32;\n        unsigned td = atr[pos++];\n        protocol = td & 15;\n        y = td >> 4;\n        ++group;\n    }\n    if (pos + (atr[1] & 15) > n) return 32;\n    return ifsc;\n}\n\nstatic void read_parameters(void) {')
+          s, count = re.subn(r'(?m)^([ \t]*)g_ifsc = 32;[ \t]*\n(?:[ \t]*\n)*[ \t]*read_parameters\(\);',
+                             lambda m: m[1] + 'g_ifsc = atr_t1_ifsc(atr, n);\n' + m[1] + 'LOGI("ATR-derived IFSC=%d", g_ifsc);\n' + m[1] + 'read_parameters();', s)
+          if count != 1:
+              raise SystemExit(f'Unexpected IFSC initialization: {count} matches')
+          replace_once('LOGI("ATR %d bytes", n);',
+                       'LOGI("ATR %d bytes", n);\n'
+                       '    for (int i = 0; i < n; ++i) LOGI("ATR[%d]=%02x", i, (unsigned)atr[i]);')
           p.write_text(s)
           PY
           git diff --check
           git diff | tee "$RUNNER_TEMP/acr40u.patch"
-          git -c user.name='Local test build' -c user.email='test@example.invalid' commit -am 'Test ACR40U-A1 CCID endpoints'
+          git -c user.name='Local test build' -c user.email='test@example.invalid' commit -am 'Test ACR40U-A1 endpoints and ATR IFSC fallback'
           git rev-parse HEAD | tee "$RUNNER_TEMP/acr40u-source-commit.txt"
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
       - name: Build debug APK
@@ -85,21 +99,21 @@ jobs:
           mkdir -p output
           mapfile -t apks < <(find dtv-android/mirakc/build/outputs/apk/debug -name '*.apk' -type f)
           test "${#apks[@]}" -eq 1
-          cp "${apks[0]}" output/mirakc-v0.4.1-acr40u-test.apk
+          cp "${apks[0]}" output/mirakc-v0.4.1-acr40u-ifsc-test.apk
           python3 - <<'PY'
           import zipfile
-          with zipfile.ZipFile('output/mirakc-v0.4.1-acr40u-test.apk') as z:
+          with zipfile.ZipFile('output/mirakc-v0.4.1-acr40u-ifsc-test.apk') as z:
               libs = [n for n in z.namelist() if n.startswith('lib/armeabi-v7a/') and n.endswith('.so')]
               assert libs, 'APK lacks armeabi-v7a native libraries'
               print('\n'.join(libs))
           PY
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs output/mirakc-v0.4.1-acr40u-test.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs output/mirakc-v0.4.1-acr40u-ifsc-test.apk
           (cd output && sha256sum *.apk > SHA256SUMS.txt)
           cp "$RUNNER_TEMP/acr40u.patch" "$RUNNER_TEMP/acr40u-source-commit.txt" output/
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: mirakc-v0.4.1-acr40u-test
+          name: mirakc-v0.4.1-acr40u-ifsc-test
           path: output/
           if-no-files-found: error
       - name: Upload build log
